@@ -53,7 +53,7 @@ jobs:
               start = time.perf_counter()
               r,c,d = fn(xyz,format='rcd')
               elapsed = time.perf_counter()-start
-              rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
+              rss = int(next(line for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('VmHWM:')).split()[1])/1024
               assert len(r) == len(c) == len(d) == len(xyz)*(len(xyz)-1)//2
               print(json.dumps([elapsed*1000,rss,len(xyz),len(d)]))
               sys.exit()
@@ -101,6 +101,15 @@ jobs:
           assert tuple(map(len,new(coords,format='rcd',seqsep=3))) == (3,3,3)
           print('CONTROL seqsep 3 lengths old=6/6/3 new=3/3/3')
           for name in ['pdb1ubi.pdb','pdb3enl.pdb']:
+              result={'old':[],'new':[]}
+              for i in range(4):
+                  for mode in (['old','new'] if i%2==0 else ['new','old']):
+                      out=subprocess.check_output([sys.executable,__file__,name,mode],text=True)
+                      result[mode].append(json.loads(out.strip().splitlines()[-1]))
+                      print('SAMPLE',name,mode,result[mode][-1])
+              a,b=[np.median(v,axis=0) for v in result.values()]
+              print(f'RESULT {name} atoms={int(b[2])} pairs={int(b[3])} time_ms={a[0]:.2f}->{b[0]:.2f} speedup={a[0]/b[0]:.2f} rss_MiB={a[1]:.1f}->{b[1]:.1f}')
+          for name in ['pdb1ubi.pdb','pdb3enl.pdb']:
               atoms=prody.parsePDB(str(data/name))
               xyz=atoms.getCoords()
               r,c,d=new(atoms,format='rcd')
@@ -110,14 +119,6 @@ jobs:
               assert len(r)==len(xyz)*(len(xyz)-1)//2
               print('CONTROL',name,len(d),'indices and distances identical')
               del r,c,d,a,b,e,x,y
-          for name in ['pdb1ubi.pdb','pdb3enl.pdb']:
-              result={'old':[],'new':[]}
-              for i in range(4):
-                  for mode in (['old','new'] if i%2==0 else ['new','old']):
-                      out=subprocess.check_output([sys.executable,__file__,name,mode],text=True)
-                      result[mode].append(json.loads(out.strip().splitlines()[-1]))
-              a,b=[np.median(v,axis=0) for v in result.values()]
-              print(f'RESULT {name} atoms={int(b[2])} pairs={int(b[3])} time_ms={a[0]:.2f}->{b[0]:.2f} speedup={a[0]/b[0]:.2f} rss_MiB={a[1]:.1f}->{b[1]:.1f}')
           PY
           python -u compare_pairs.py
       - name: Run measure test suite
