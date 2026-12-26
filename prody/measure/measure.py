@@ -5,7 +5,7 @@ from numbers import Integral, Number
 
 from numpy import ndarray, power, sqrt, array, zeros, arccos, dot
 from numpy import sign, tile, concatenate, pi, cross, subtract, var
-from numpy import unique, where, divide, power
+from numpy import unique, where, divide, power, arange
 
 from prody.atomic import Atomic, Residue, Atom, extendAtomicData
 from prody.kdtree import KDTree
@@ -89,24 +89,25 @@ def buildDistMatrix(atoms1, atoms2=None, unitcell=None, format='mat', seqsep=Non
         elif unitcell.shape != (3,):
             raise ValueError('unitcell.shape must be (3,)')
 
+    if symmetric and format not in DISTMAT_FORMATS:
+        raise ValueError('format must be one of mat, rcd, or arr')
+    if symmetric and format != 'mat':
+        dist = concatenate([getDistance(xyz, atoms2[i+spacing:], unitcell)
+                            for i, xyz in enumerate(atoms1)])
+        if format == 'arr':
+            return dist
+
+        # Match the slices used for distances without building a tuple per pair.
+        indices = arange(len(atoms1))
+        columns = [indices[i+spacing:] for i in range(len(atoms1))]
+        row = indices.repeat([len(cols) for cols in columns])
+        return row, concatenate(columns), dist
+
     dist = zeros((len(atoms1), len(atoms2)))
     if symmetric:
-        if format not in DISTMAT_FORMATS:
-            raise ValueError('format must be one of mat, rcd, or arr')
-        if format == 'mat':
-            for i, xyz in enumerate(atoms1[:-1]):
-                dist[i, i+spacing:] = dist[i+spacing:, i] = getDistance(xyz, atoms2[i+spacing:],
-                                                            unitcell)
-        else:
-            dist = concatenate([getDistance(xyz, atoms2[i+spacing:], unitcell)
-                                for i, xyz in enumerate(atoms1)])
-            if format == 'rcd':
-                n_atoms = len(atoms1)
-                rc = array([(i, j) for i in range(n_atoms)
-                            for j in range(i + 1, n_atoms)])
-                row, col = rc.T
-                dist = (row, col, dist)
-
+        for i, xyz in enumerate(atoms1[:-1]):
+            dist[i, i+spacing:] = dist[i+spacing:, i] = getDistance(
+                xyz, atoms2[i+spacing:], unitcell)
     else:
         for i, xyz in enumerate(atoms1):
             dist[i] = getDistance(xyz, atoms2, unitcell)

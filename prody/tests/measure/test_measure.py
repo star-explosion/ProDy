@@ -24,6 +24,31 @@ UBI_NTER = UBI['A', 1]
 UBI_GLY10 = UBI['A', 10]
 UBI_CTER = UBI['A', 76]
 
+
+class TestCompactDistances(unittest.TestCase):
+
+    def testPeriodicDistances(self):
+        coords = array([[0., 0., 0.], [2., 0., 0.], [9., 0., 0.]])
+        cell = array([10., 10., 10.])
+        row, col, dist = buildDistMatrix(coords, unitcell=cell, format='rcd')
+        assert_equal(row, [0, 0, 1])
+        assert_equal(col, [1, 2, 2])
+        assert_equal(dist, [2., 1., 3.])
+        assert_equal(buildDistMatrix(coords, unitcell=cell, format='arr'), dist)
+
+    def testSequenceSeparation(self):
+        coords = array([[0., 0., 0.], [1., 0., 0.], [4., 0., 0.], [8., 0., 0.]])
+        row, col, dist = buildDistMatrix(coords, format='rcd', seqsep=3)
+        assert_equal(row, [0, 0, 1])
+        assert_equal(col, [2, 3, 3])
+        assert_equal(dist, [4., 8., 7.])
+
+    def testNoPairs(self):
+        for coords, sep in [(ones((1, 3)), None), (ones((3, 3)), 5)]:
+            for values in buildDistMatrix(coords, format='rcd', seqsep=sep):
+                assert_equal(values.shape, (0,))
+
+
 class TestDihedrals(unittest.TestCase):
 
     """Test functions that calculate dihedral angles."""
