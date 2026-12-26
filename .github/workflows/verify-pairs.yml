@@ -22,12 +22,12 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
       - name: Build ProDy
         run: |
           git rev-parse HEAD
           test "$(git rev-parse HEAD^)" = "3aaff1002365e24d3aa54d315d9fe7dcd2888a4d"
-          python -m pip install numpy==1.26.4 scipy==1.13.1 'setuptools<81' wheel pytest matplotlib biopython requests mmtf-python
+          python -m pip install 'numpy>=2,<3' scipy 'setuptools<81' wheel pytest matplotlib biopython requests mmtf-python
           python -m pip install --no-build-isolation -e .
           python setup.py build_ext --inplace
       - name: Compare pair identities and measure default rcd
@@ -96,6 +96,20 @@ jobs:
               full=np.linalg.norm(xyz[:,None,:]-xyz[None,:,:],axis=2)
               assert list(zip(r[d<8],c[d<8])) == list(zip(*np.where(np.triu(full < 8,k=1))))
           print('CONTROL 116 models, all distances and contact pairs below 8 angstrom match')
+          coords = np.array([[0.,0.,0.],[1.,0.,0.],[4.,0.,0.],[8.,0.,0.]])
+          assert tuple(map(len,old(coords,format='rcd',seqsep=3))) == (6,6,3)
+          assert tuple(map(len,new(coords,format='rcd',seqsep=3))) == (3,3,3)
+          print('CONTROL seqsep 3 lengths old=6/6/3 new=3/3/3')
+          for name in ['pdb1ubi.pdb','pdb3enl.pdb']:
+              atoms=prody.parsePDB(str(data/name))
+              xyz=atoms.getCoords()
+              r,c,d=new(atoms,format='rcd')
+              a,b,e=old(atoms,format='rcd')
+              for x,y in zip((r,c,d),(a,b,e)):
+                  np.testing.assert_array_equal(x,y)
+              assert len(r)==len(xyz)*(len(xyz)-1)//2
+              print('CONTROL',name,len(d),'indices and distances identical')
+              del r,c,d,a,b,e,x,y
           for name in ['pdb1ubi.pdb','pdb3enl.pdb']:
               result={'old':[],'new':[]}
               for i in range(4):
