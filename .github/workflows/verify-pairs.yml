@@ -1,0 +1,231 @@
+name: Compare row-wise distance allocation
+on:
+  push:
+    branches: ['verify/distance-buffer-04d722e']
+permissions:
+  contents: read
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      VECLIB_MAXIMUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PRODY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 813a0c65a6928cb5af5fe1141e83f82a04c17af2
+          persist-credentials: false
+      - uses: mamba-org/setup-micromamba@v1
+        with:
+          environment-file: environment.yml
+          cache-environment: false
+          create-args: python=3.12
+      - name: Run the upstream Linux build and test command
+        shell: bash -l {0}
+        run: |
+          set -e
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "813a0c65a6928cb5af5fe1141e83f82a04c17af2"
+          pip install -e .
+          python setup.py build_ext --inplace --force
+          ls -lh prody/proteins/hpb.so
+          python -c "import matplotlib.pyplot, prody, numpy, sys; print('ENV', sys.version, numpy.__version__, prody.__file__)"
+          pytest -v -k "not testCommandExample19 and not testCommandExample20"
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PRODY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 813a0c65a6928cb5af5fe1141e83f82a04c17af2
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build ProDy
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^)" = "3aaff1002365e24d3aa54d315d9fe7dcd2888a4d"
+          if [ "${{ matrix.python }}" = "3.11" ]; then
+            python -m pip install numpy==1.26.4 scipy==1.13.1
+          else
+            python -m pip install 'numpy>=2,<3' scipy
+          fi
+          python -m pip install 'setuptools<81' wheel pytest matplotlib biopython requests mmtf-python
+          python -m pip install --no-build-isolation -e .
+          python setup.py build_ext --inplace
+      - name: Compare pair identities and measure default rcd
+        run: |
+          cat > compare_pairs.py <<'PY'
+          import itertools, ast, gc, importlib, json, platform, resource, statistics, subprocess, sys, time
+          from pathlib import Path
+          import numpy as np
+          import prody
+
+          m = importlib.import_module('prody.measure.measure')
+          new = m.buildDistMatrix
+          base = subprocess.check_output(['git','show','HEAD^:prody/measure/measure.py'],text=True)
+          fn = next(x for x in ast.parse(base).body if isinstance(x,ast.FunctionDef) and x.name=='buildDistMatrix')
+          ns = vars(m).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'<parent>','exec'), ns)
+          old = ns['buildDistMatrix']
+          prev_src = subprocess.check_output(['git','show','04d722e09e73795b3e75664d370e153fcd425914:prody/measure/measure.py'],text=True)
+          prev_fn = next(x for x in ast.parse(prev_src).body if isinstance(x,ast.FunctionDef) and x.name=='buildDistMatrix')
+          prev_ns = vars(m).copy()
+          exec(compile(ast.Module(body=[prev_fn],type_ignores=[]),'<previous>','exec'),prev_ns)
+          previous = prev_ns['buildDistMatrix']
+          assert Path(m.__file__).resolve() == Path('prody/measure/measure.py').resolve()
+          data = Path('prody/tests/datafiles')
+          if len(sys.argv)>1:
+              xyz = prody.parsePDB(str(data / sys.argv[1])).getCoords()
+              fn = {'old':old, 'previous':previous, 'new':new}[sys.argv[2]]
+              gc.collect()
+              start = time.perf_counter()
+              fmt = sys.argv[3]
+              result = fn(xyz,format=fmt)
+              elapsed = time.perf_counter()-start
+              rss = int(next(line for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('VmHWM:')).split()[1])/1024
+              if fmt == 'rcd':
+                  r,c,d = result
+                  assert len(r)==len(c)==len(d)
+              else:
+                  d=result
+              assert len(d) == len(xyz)*(len(xyz)-1)//2
+              print(json.dumps([elapsed*1000,rss,len(xyz),len(d)]))
+              sys.exit()
+          print('ENV',platform.python_version(),np.__version__,m.__file__)
+          rng = np.random.default_rng(793)
+          count = 0
+          for dt in [np.float32,np.float64]:
+              for n in [1,2,7,35]:
+                  xyz = rng.normal(size=(n,3)).astype(dt)
+                  for box in [None,np.array([3.,4.,5.])]:
+                      for sep in [None,0,1,2,3,5,n+3]:
+                          args = dict(seqsep=sep,unitcell=box)
+                          for fmt in ['arr','mat']:
+                              a,b = old(xyz,format=fmt,**args),new(xyz,format=fmt,**args)
+                              assert a.dtype==b.dtype
+                              np.testing.assert_array_equal(a,b)
+                          r,c,d = new(xyz,format='rcd',**args)
+                          np.testing.assert_array_equal(d,old(xyz,format='arr',**args))
+                          gap = 1 if sep is None else sep-1
+                          pairs = [(i,j) for i in range(n) for j in list(range(n))[i+gap:]]
+                          assert list(zip(r,c))==pairs and len(r)==len(c)==len(d)
+                          delta = xyz[r]-xyz[c]
+                          if box is not None:
+                              delta -= np.round(delta/box)*box
+                          np.testing.assert_allclose(d,np.linalg.norm(delta,axis=1),rtol=1e-6,atol=1e-7)
+                          if n>1 and sep in [None,2]:
+                              for x,y in zip((r,c,d),old(xyz,format='rcd',**args)):
+                                  np.testing.assert_array_equal(x,y)
+                          rect = new(xyz, xyz[:2],format='arr',**args)
+                          np.testing.assert_array_equal(rect,old(xyz,xyz[:2],format='arr',**args))
+                          count+=1
+          print('CONTROL',count,'combinations OK')
+          extra = 0
+          for dt in [np.float32, np.float64]:
+              xyz = rng.normal(size=(53,3)).astype(dt)
+              for view in [xyz[::-1],xyz[::3],np.asfortranarray(xyz)]:
+                  view.flags.writeable = False
+                  for cell in [None, np.array([1.,2.,3.])]:
+                      for sep in [None,1,2,3,7,len(view)+1]:
+                          kwargs = dict(seqsep=sep, unitcell=cell)
+                          got = new(view,format='rcd',**kwargs)
+                          for x,y in zip(got,previous(view,format='rcd',**kwargs)):
+                              np.testing.assert_array_equal(x,y,strict=True)
+                          for fmt in ['mat','arr','rcd']:
+                              np.testing.assert_array_equal(new(view,view[::5],format=fmt,**kwargs),old(view,view[::5],format=fmt,**kwargs),strict=True)
+                          np.testing.assert_array_equal(got[2],old(view,format='arr',**kwargs),strict=True)
+                          extra += 1
+          print('CONTROL',extra,'read-only array layouts with rectangular outputs matched')
+          for fmt in ['mat','arr','rcd','invalid']:
+              for fn in [old,new]:
+                  empty = np.empty((0,3))
+                  try:
+                      res = fn(empty,format=fmt)
+                  except ValueError:
+                      assert fmt != 'mat'
+                  else:
+                      assert fmt=='mat' and res.shape == (0,0)
+          print('CONTROL empty input response unchanged')
+          ens=prody.parsePDB(str(data/'pdb2k39_ca.pdb')).getCoordsets()
+          assert len(ens)==116
+          for xyz in ens:
+              r,c,d=new(xyz,format='rcd')
+              a,b,e=old(xyz,format='rcd')
+              for x,y in zip((r,c,d),(a,b,e)):
+                  np.testing.assert_array_equal(x,y)
+              full=np.linalg.norm(xyz[:,None,:]-xyz[None,:,:],axis=2)
+              assert list(zip(r[d<8],c[d<8])) == list(zip(*np.where(np.triu(full < 8,k=1))))
+          print('CONTROL 116 models, all distances and contact pairs below 8 angstrom match')
+          coords = np.array([[0.,0.,0.],[1.,0.,0.],[4.,0.,0.],[8.,0.,0.]])
+          assert tuple(map(len,old(coords,format='rcd',seqsep=3))) == (6,6,3)
+          assert tuple(map(len,new(coords,format='rcd',seqsep=3))) == (3,3,3)
+          print('CONTROL seqsep 3 lengths old=6/6/3 new=3/3/3')
+          for dtype in (np.float16,np.float32,np.float64,np.int16,np.int32):
+              for shape in [(1,3),(4,3),(8,4,3),(5,2,4,3)]:
+                  coords=rng.integers(-5,6,size=shape).astype(dtype)
+                  for sep in [None,0,1,2,3,6,12]:
+                      dist=old(coords,format='arr',seqsep=sep)
+                      np.testing.assert_array_equal(dist,new(coords,format='arr',seqsep=sep),strict=True)
+                      for a,b in zip(previous(coords,format='rcd',seqsep=sep),new(coords,format='rcd',seqsep=sep)):
+                          np.testing.assert_array_equal(a,b,strict=True)
+          print('CONTROL 140 dtype, shape and separation combinations')
+          versions={'old':old,'previous':previous,'new':new}
+          for fmt in ['arr','rcd']:
+              for n in [8,76]:
+                  xyz=rng.normal(size=(n,3))
+                  times={name:[] for name in versions}
+                  for v in itertools.permutations(versions):
+                      for name in v:
+                          f=versions[name]
+                          f(xyz,format=fmt)
+                          start=time.perf_counter()
+                          for _ in range(60):
+                              f(xyz,format=fmt)
+                          times[name].append((time.perf_counter()-start)*1e6/60)
+                  print('SMALL',fmt,n,'us',*[round(statistics.median(v),2) for v in times.values()])
+          for fmt,name in [('arr','pdb1ubi.pdb'),('arr','pdb3enl.pdb'),('rcd','pdb1ubi.pdb'),('rcd','pdb3enl.pdb')]:
+              result={key:[] for key in versions}
+              for order in itertools.permutations(result):
+                  for mode in order:
+                      out=subprocess.check_output([sys.executable,__file__,name,mode,fmt],text=True)
+                      result[mode].append(json.loads(out.strip().splitlines()[-1]))
+                      print('SAMPLE',fmt,name,mode,result[mode][-1])
+              a,h,b=[np.median(v,axis=0) for v in result.values()]
+              print(f'RESULT {fmt} {name} atoms={int(b[2])} pairs={int(b[3])} time_ms={a[0]:.2f}/{h[0]:.2f}/{b[0]:.2f} speedup={a[0]/b[0]:.2f} rss_MiB={a[1]:.1f}/{h[1]:.1f}/{b[1]:.1f}')
+          for name in ['pdb1ubi.pdb','pdb3enl.pdb']:
+              atoms=prody.parsePDB(str(data/name))
+              xyz=atoms.getCoords()
+              arr=new(atoms,format='arr')
+              np.testing.assert_array_equal(arr,old(atoms,format='arr'),strict=True)
+              del arr
+              r,c,d=new(atoms,format='rcd')
+              a,b,e=old(atoms,format='rcd')
+              for x,y in zip((r,c,d),(a,b,e)):
+                  np.testing.assert_array_equal(x,y)
+              assert len(r)==len(xyz)*(len(xyz)-1)//2
+              print('CONTROL',name,len(d),'indices and distances identical')
+              del r,c,d,a,b,e,x,y
+          PY
+          python -u compare_pairs.py
+      - name: Run measure test suite
+        if: success() || failure()
+        run: python -m pytest prody/tests/measure -q --tb=short
