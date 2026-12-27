@@ -1,0 +1,204 @@
+name: Check compact distances on noncontiguous atom selections
+on:
+  push:
+    branches: ['verify/selection-indices-e46ab23']
+permissions:
+  contents: read
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            py: '3.10'
+          - os: ubuntu-latest
+            py: '3.11'
+          - os: ubuntu-latest
+            py: '3.12'
+          - os: macos-15-intel
+            py: '3.12'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 22
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      VECLIB_MAXIMUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PRODY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7a98f8df5941bb7701398c9e6f3d3479782291d9
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: mamba-org/setup-micromamba@v1
+        with:
+          environment-file: environment.yml
+          cache-environment: false
+          create-args: python=${{ matrix.py }}
+      - name: Verify checkout
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "7a98f8df5941bb7701398c9e6f3d3479782291d9"
+          test "$(git rev-parse HEAD^)" = "3aaff1002365e24d3aa54d315d9fe7dcd2888a4d"
+      - name: Build & compile HPB (Linux)
+        if: runner.os == 'Linux'
+        shell: bash -l {0}
+        run: |
+          pip install -e .
+          python setup.py build_ext --inplace --force
+          ls -lh prody/proteins/hpb.so || { echo "hpb.so missing"; exit 1; }
+
+      - name: Build & compile HPB (macOS)
+        if: runner.os == 'macOS'
+        shell: bash -l {0}
+        run: |
+          export CFLAGS="${CFLAGS} -D__NO_FLOAT16"
+          export CPPFLAGS="${CPPFLAGS} -D__NO_FLOAT16"
+
+          pushd prody/proteins/hpbmodule
+
+          gfortran -O3 -fPIC -c reg_tet.f || exit 1
+          
+          PYINC=$(python -c "import sysconfig; print(sysconfig.get_path('include'))")
+          PYLIBDIR=$(python -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")
+          export LIBRARY_PATH="$CONDA_PREFIX/lib:$PYLIBDIR:$LIBRARY_PATH"
+
+          g++ -O3 -g -fPIC -I"${PYINC}" -c hpbmodule.cpp -o hpbmodule.o || exit 1
+
+          g++ -dynamiclib -undefined dynamic_lookup \
+              -o hpb.so hpbmodule.o reg_tet.o \
+              -L"${PYLIBDIR}" -L"$CONDA_PREFIX/lib" -lgfortran || exit 1
+          
+          cp hpb.so ../
+          popd
+          
+          pip install -e .
+          python setup.py build_ext --inplace --force
+
+      - name: Compare compact outputs with the parent and independent reference
+        shell: bash -l {0}
+        run: |
+          set -e
+          python - <<'PY'
+          import ast, importlib, inspect, itertools, subprocess, sys, platform
+          from pathlib import Path
+          import numpy as np
+          m = importlib.import_module('prody.measure.measure')
+          assert Path(m.__file__).resolve() == Path('prody/measure/measure.py').resolve()
+          print("ENV", platform.system(), platform.machine(), sys.version, np.__version__)
+          parent = subprocess.check_output(["git","show","HEAD^:prody/measure/measure.py"], text=True)
+          dist = m.getDistance
+
+          # Model the integer promotion proposed in ProDy #2310 at a8ffcd7.
+          def promote(a, b, cell):
+              if np.asarray(a).dtype.kind in 'iu' or np.asarray(b).dtype.kind in 'iu':
+                  a = np.asarray(a, dtype=float)
+                  b = np.asarray(b, dtype=float)
+              return dist(a,b,cell)
+
+          def bind(source, f):
+              fn = next(x for x in ast.parse(source).body if isinstance(x,ast.FunctionDef) and x.name=='buildDistMatrix')
+              ns = dict(vars(m), getDistance=f)
+              exec(compile(ast.Module(body=[fn],type_ignores=[]),'<comparison>','exec'),ns)
+              return ns['buildDistMatrix']
+
+          types = (np.int8,np.uint8,np.int16,np.uint16,np.int32,np.uint32,np.int64,np.uint64,np.float32,np.float64)
+          for f in [dist, promote]:
+              old = bind(parent,f)
+              new = bind(inspect.getsource(m.buildDistMatrix),f)
+              checked = 0
+              for typ, n, sep, periodic in itertools.product(types,(1,2,7,35),(None,0,1,2,3,7,36),(False,True)):
+                  if periodic and np.dtype(typ).kind in 'iu' and f is dist:
+                      continue
+                  cell = np.array([302.,403.,100.]) if periodic else None
+                  xyz = (np.arange(n*3).reshape(n,3)*11%101).astype(typ)
+                  if n>1 and xyz.itemsize>1:
+                      xyz[0] = [0,0,0]
+                      xyz[1] = [300,400,0]
+                  saved = xyz.copy()
+                  kw = dict(unitcell=cell,seqsep=sep)
+                  with np.errstate(invalid='ignore',over='ignore'):
+                      expected = old(xyz,format='arr',**kw)
+                      arr = new(xyz,format='arr',**kw)
+                      row,col,actual = new(xyz,format='rcd',**kw)
+                  for a in (arr,actual):
+                      assert a.dtype == expected.dtype
+                      np.testing.assert_array_equal(a,expected)
+                  gap = 1 if sep is None else sep-1
+                  assert list(zip(row,col)) == [(i,j) for i in range(n) for j in range(n)[i+gap:]]
+                  assert len(row)==len(col)==len(arr)
+                  if f is promote:
+                      delta = saved[row].astype(float)-saved[col].astype(float)
+                      if periodic:
+                          delta -= np.rint(delta/cell)*cell
+                      np.testing.assert_allclose(actual,np.linalg.norm(delta,axis=1),rtol=1e-6)
+                  np.testing.assert_array_equal(saved,xyz)
+                  checked += 1
+              print('RESULT',f.__name__,checked,'distance arrays, index pairs, unchanged inputs')
+          PY
+      - name: Verify indices and distances on 1UBI selections
+        shell: bash -l {0}
+        run: |
+          set -e
+          git diff --check HEAD^ HEAD
+          python -u - <<'PY'
+          from pathlib import Path
+          import ast
+          import subprocess
+          import numpy as np
+          import prody
+          from prody.tests.datafiles import parseDatafile
+
+          path = 'prody/measure/measure.py'
+          benchmark = subprocess.check_output(['git','show','e46ab230ad0ca6df86e03b799f2e518daf6986d5:'+path],text=True)
+          def executable(text):
+              tree = ast.parse(text)
+              fn = next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='buildDistMatrix')
+              assert ast.get_docstring(fn)
+              del fn.body[0]
+              return ast.dump(tree)
+          assert executable(benchmark)==executable(Path(path).read_text())
+          print('CONTROL executable code matches the benchmark version including all other functions')
+          atoms=parseDatafile('1ubi')
+          sel=atoms.select('chain A and name CA and resnum 1 10 20 76')
+          assert sel.getResnums().tolist()==[1,10,20,76]
+          print('INPUT 1UBI positions in parent',sel.getIndices().tolist(),'resnums',sel.getResnums().tolist())
+          r,c,d=prody.buildDistMatrix(sel,format='rcd',seqsep=3)
+          print('RESULT 1UBI',r.tolist(),c.tolist(),d.tolist())
+          expected=np.array([[26.381,25.361,2.894],[28.926,44.064,14.710],[28.083,16.845,9.162],[40.374,39.813,33.944]])
+          np.testing.assert_allclose(sel.getCoords(),expected,atol=1e-6)
+          np.testing.assert_allclose(d,np.linalg.norm(expected[[0,0,1]]-expected[[2,3,3]],axis=1),rtol=1e-7)
+          checked=0
+          for selection in (sel, atoms.select('resnum 1 10 20 76 and chain A'), atoms.select('name CA'), atoms.select('protein and backbone')):
+              n=len(selection)
+              xyz=selection.getCoords()
+              for sep in (None,1,2,3,4,10,n,n+1,n+2):
+                  k=1 if sep is None else sep-1
+                  rows,cols=np.triu_indices(n,k=k)
+                  for cell in (None,np.array([40.,50.,30.])):
+                      result=prody.buildDistMatrix(selection,format='rcd',seqsep=sep,unitcell=cell)
+                      a,b,v=result
+                      np.testing.assert_array_equal(a,rows)
+                      np.testing.assert_array_equal(b,cols)
+                      delta=xyz[rows]-xyz[cols]
+                      if cell is not None:
+                          delta-=np.rint(delta/cell)*cell
+                      np.testing.assert_allclose(v,np.linalg.norm(delta,axis=1),rtol=1e-12,atol=1e-12)
+                      np.testing.assert_array_equal(v,prody.buildDistMatrix(selection,format='arr',seqsep=sep,unitcell=cell))
+                      checked+=1
+          print('CONTROL',checked,'1UBI atomic selection checks: independent triangle, pair order and distances')
+          PY
+      - name: Run measurement tests
+        shell: bash -l {0}
+        run: pytest -q prody/tests/measure
+
+      - name: Run the upstream test command
+        shell: bash -l {0}
+        run: |
+          set -e
+          python -c "import matplotlib.pyplot"
+          pytest -v -k "not testCommandExample19 and not testCommandExample20"
