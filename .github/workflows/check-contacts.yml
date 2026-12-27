@@ -1,0 +1,94 @@
+name: Check ProDy contact counts from complete PDB files
+on:
+  push:
+    branches: ['verify/compact-contacts-57631aa']
+permissions:
+  contents: read
+jobs:
+  contacts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PRODY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 57631aac4b43558b1c9c503468193ede81ff4f7d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build the reviewed source and check the measurement suite
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 57631aac4b43558b1c9c503468193ede81ff4f7d
+          test "$(git rev-parse HEAD^)" = 3aaff1002365e24d3aa54d315d9fe7dcd2888a4d
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          git grep -n 'buildDistMatrix(' -- prody/ | cut -c1-160 | head -60 || true
+          python -m pip install 'numpy>=2,<3' scipy 'setuptools<81' wheel pytest matplotlib biopython requests mmtf-python
+          python -m pip install --no-build-isolation -e .
+          python setup.py build_ext --inplace
+          python -m pytest -q prody/tests/measure
+      - name: Time file parsing, compact pair generation and contact counting
+        run: |
+          python -u - <<'PY'
+          import gc, importlib, platform, subprocess, time
+          from pathlib import Path
+          import numpy as np
+          import scipy
+          from scipy.spatial import cKDTree
+          import prody
+          m=importlib.import_module('prody.measure.measure')
+          path='prody/measure/measure.py'
+          assert Path(m.__file__).resolve()==Path(path).resolve()
+          ns=dict(__name__='upstream_measure')
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+path]),'upstream_measure.py','exec'),ns)
+          old=ns['buildDistMatrix']
+          new=m.buildDistMatrix
+          assert new is prody.buildDistMatrix and old is not new
+          print('ENV',platform.python_version(),np.__version__,scipy.__version__,prody.__version__)
+          print('CPU',next(s for s in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in s))
+          def count(fn, path, radius):
+              frames=prody.parsePDB(path).getCoordsets()
+              n=frames.shape[1]
+              counts=np.zeros((n,n),dtype=np.uint16)
+              for x in frames:
+                  if fn is None:
+                      pairs=cKDTree(x).query_pairs(radius,output_type='ndarray')
+                      i,j=pairs.T
+                      hit=np.linalg.norm(x[i]-x[j],axis=1)<radius
+                  else:
+                      i,j,d=fn(x,format='rcd')
+                      hit=d<radius
+                      del d
+                  counts[i[hit],j[hit]]+=1
+                  del i,j,hit
+              return frames.shape,counts
+          for name, models, atoms, radius in [('2k39_ca',116,76,8.),('1ubi',1,683,4.5),('3enl',1,3647,4.5)]:
+              filename='prody/tests/datafiles/pdb'+name+'.pdb'
+              shape,expected=count(None,filename,radius)
+              assert shape==(models,atoms,3) and expected.max()==models
+              print('INPUT',name,shape,radius,'contacts across models',expected.sum(),'distinct',np.count_nonzero(expected),'variable',np.count_nonzero((expected>0)&(expected<models)))
+              data=[[],[]]
+              for r in range(-2,8):
+                  for k in ([0,1] if r%2==0 else [1,0]):
+                      gc.collect()
+                      t=time.perf_counter_ns()
+                      actual,out=count((old,new)[k],filename,radius)
+                      elapsed=(time.perf_counter_ns()-t)/1e6
+                      assert actual==shape and np.array_equal(expected,out),(name,r,k)
+                      del out
+                      if r>=0: data[k].append(elapsed)
+              a,b=np.median(data,axis=1)
+              print('CHECK',name,'all 20 contact matrices identical to independent tree search')
+              print('SAMPLES',name,np.round(data,3).tolist())
+              print('RESULT',name,'ms',round(a,3),round(b,3),'ratio',round(a/b,3),'wins',sum(x>y for x,y in zip(*data)))
+          PY
+          git diff --exit-code HEAD -- prody/measure/measure.py prody/tests/measure/test_measure.py
