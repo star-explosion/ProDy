@@ -1,0 +1,205 @@
+name: Check compact distances before and after integer promotion
+on:
+  push:
+    branches: ['verify/compact-merge-57631aa']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        upstream: [main, pr2310]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PRODY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 57631aac4b43558b1c9c503468193ede81ff4f7d
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the result of Git's three-way merge
+        run: |
+          set -eu
+          candidate=$(git rev-parse HEAD)
+          upstream=$(git rev-parse HEAD^)
+          echo "CANDIDATE $candidate PARENT $upstream"
+          test "$candidate" = 57631aac4b43558b1c9c503468193ede81ff4f7d
+          test "$upstream" = 3aaff1002365e24d3aa54d315d9fe7dcd2888a4d
+          tree=$(git rev-parse "HEAD^{tree}")
+          if [ "${{ matrix.upstream }}" = pr2310 ]; then
+            upstream=a8ffcd7edd33e605d8e1ab72cb4e1acfa85019a2
+            git fetch --no-tags https://github.com/prody/ProDy.git "$upstream"
+            tree=$(git merge-tree --write-tree "$upstream" "$candidate")
+            echo "MERGED $upstream $tree"
+          fi
+          git checkout --detach "$upstream"
+          git checkout "$tree" -- prody/measure/measure.py prody/tests/measure/test_measure.py
+          test "$(git write-tree)" = "$tree"
+          git diff --exit-code "$candidate" -- prody/measure/measure.py prody/tests/measure/test_measure.py
+          git diff --check HEAD
+          git diff --stat HEAD
+      - uses: mamba-org/setup-micromamba@v1
+        with:
+          environment-file: environment.yml
+          cache-environment: false
+          create-args: python=3.12
+      - name: Build extensions
+        shell: bash -l {0}
+        run: |
+          set -e
+          pip install -e .
+          python setup.py build_ext --inplace --force
+          ls -lh prody/proteins/hpb.so
+      - name: Verify coordinates, periodic boundaries and structure ensembles
+        shell: bash -l {0}
+        run: |
+          set -e
+          python -u - <<'PY'
+          import ast, importlib, itertools, platform, subprocess, sys
+          from pathlib import Path
+          import numpy as np
+          import prody
+          m=importlib.import_module('prody.measure.measure')
+          assert Path(m.__file__).resolve()==Path('prody/measure/measure.py').resolve()
+          parent=subprocess.check_output(['git','show','HEAD:prody/measure/measure.py'],text=True)
+          fn=next(x for x in ast.parse(parent).body if isinstance(x,ast.FunctionDef) and x.name=='buildDistMatrix')
+          ns=vars(m).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'<parent>', 'exec'),ns)
+          old=ns['buildDistMatrix']
+          new=m.buildDistMatrix
+          merged=Path('prody/tests/utilities/test_integer_distance.py').exists()
+          print('ENV',platform.python_version(),np.__version__,prody.__version__,m.__file__,'merged',merged)
+          def verify(xyz, sep, cell):
+              saved=xyz.copy()
+              args=dict(seqsep=sep,unitcell=cell)
+              n=len(xyz)
+              step=1 if sep is None else sep-1
+              want=[(i,j) for i in range(n) for j in range(n)[i+step:]]
+              with np.errstate(invalid='ignore',over='ignore'):
+                  expected=old(xyz,format='arr',**args)
+                  r,c,d=new(xyz,format='rcd',**args)
+                  arr=new(xyz,format='arr',**args)
+                  np.testing.assert_array_equal(arr,expected,strict=True)
+                  np.testing.assert_array_equal(d,expected,strict=True)
+              assert list(zip(r,c))==want and len(d)==len(want)
+              if merged or xyz.dtype.kind=='f':
+                  diff=saved[r].astype(np.float64)-saved[c].astype(np.float64)
+                  if cell is not None:
+                      diff-=np.rint(diff/cell)*cell
+                  np.testing.assert_allclose(d,np.linalg.norm(diff,axis=-1),rtol=2e-6,atol=2e-6)
+              np.testing.assert_array_equal(saved,xyz)
+          types=[np.int8,np.uint8,np.int16,np.uint16,np.int32,np.uint32,np.int64,np.uint64,np.float32,np.float64]
+          cases=0
+          for dtype,n,sep,periodic in itertools.product(types,[1,2,7,35],[None,0,1,2,3,7,36],[True,False]):
+              if not merged and periodic and np.dtype(dtype).kind in 'iu':continue
+              cell=np.array([302.,403.,100.]) if periodic else None
+              xyz=(np.arange(6*n).reshape(2*n,3)*11%101).astype(dtype)[::2]
+              if n>1 and xyz.itemsize>1:
+                  xyz[0]=[0,0,0]
+                  xyz[1]=[300,400,0]
+              xyz.flags.writeable=False
+              verify(xyz,sep,cell)
+              cases+=1
+          print('CONTROL',cases,'noncontiguous read-only arrays, parity with actual base and independent indices')
+          if merged:
+              for dtype in [np.int16,np.uint16,np.uint32]:
+                  for reverse in [False,True]:
+                      coords=np.array([[0,0,0],[300,400,0]],dtype=dtype)
+                      if reverse: coords=coords[::-1]
+                      for cell,expected in [(None,500.),(np.array([302.,403.,100.]),np.sqrt(13))]:
+                          for fmt in ('arr','rcd','mat'):
+                              value=new(coords,unitcell=cell,format=fmt)
+                              v=value[2][0] if fmt=='rcd' else value[0] if fmt=='arr' else value[0,1]
+                              np.testing.assert_allclose(v,expected)
+              print('CONTROL 36 explicit integer checks distance 500 or sqrt(13)')
+          xyz=np.array([[0.,0.,0.],[1.,0.,0.],[3.,0.,0.],[5.,0.,0.]])
+          print('RESULT seqsep=3 old/new lengths',*[tuple(map(len,func(xyz,format='rcd',seqsep=3)))for func in (old,new)])
+          models=prody.parsePDB('prody/tests/datafiles/pdb2k39_ca.pdb').getCoordsets()
+          assert len(models)==116
+          for xyz in models:
+              for sep in [None,6]:
+                  r,c,d=new(xyz,format='rcd',seqsep=sep)
+                  ii,jj=np.triu_indices(len(xyz),k=1 if sep is None else sep-1)
+                  np.testing.assert_array_equal(r,ii)
+                  np.testing.assert_array_equal(c,jj)
+                  dist=np.linalg.norm(xyz[ii]-xyz[jj],axis=1)
+                  np.testing.assert_allclose(d,dist,rtol=1e-12)
+                  np.testing.assert_array_equal(d<8.0,dist<8.0)
+                  np.testing.assert_array_equal(old(xyz,format='arr',seqsep=sep),d,strict=True)
+          print('CONTROL 116 models x 2 separations, aligned pairs, distances and contacts below 8 A')
+          
+          PY
+          if [ "${{ matrix.upstream }}" = pr2310 ]; then
+            pytest -q prody/tests/utilities/test_integer_distance.py prody/tests/measure
+          else
+            pytest -q prody/tests/measure
+          fi
+      - name: Compare complete rcd calls in separate interpreters
+        shell: bash -l {0}
+        run: |
+          set -e
+          cat > compare_compact.py <<'PY'
+          import ast, gc, importlib, itertools, json, platform, statistics, subprocess, sys, time
+          from pathlib import Path
+          import numpy as np
+          import prody
+          m=importlib.import_module('prody.measure.measure')
+          assert Path(m.__file__).resolve()==Path('prody/measure/measure.py').resolve()
+          fn=next(x for x in ast.parse(subprocess.check_output(['git','show','HEAD:prody/measure/measure.py'],text=True)).body if isinstance(x,ast.FunctionDef) and x.name=='buildDistMatrix')
+          ns=vars(m).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'<base>', 'exec'),ns)
+          def numpy_pairs(xyz):
+              d=m.buildDistMatrix(xyz,format='arr')
+              r,c=np.triu_indices(len(xyz),k=1)
+              return r,c,d
+          versions=[lambda x:ns['buildDistMatrix'](x,format='rcd'),numpy_pairs,lambda x:m.buildDistMatrix(x,format='rcd')]
+          def coords(name):
+              return prody.parsePDB('prody/tests/datafiles/pdb'+name+'.pdb').getCoords()
+          if len(sys.argv)==3:
+              xyz=coords(sys.argv[1])
+              run=versions[int(sys.argv[2])]
+              gc.collect()
+              t=time.perf_counter()
+              r,c,d=run(xyz)
+              elapsed=1000*(time.perf_counter()-t)
+              peak=int(next(l for l in Path('/proc/self/status').read_text().splitlines() if l.startswith('VmHWM:')).split()[1])/1024
+              assert len(r)==len(c)==len(d)==len(xyz)*(len(xyz)-1)//2
+              print(json.dumps([elapsed,peak]))
+              sys.exit(0)
+          print('CPU',next(l.strip()for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          print('VERSIONS upstream, same arr plus np.triu_indices, candidate')
+          for name in ['1ubi','3enl']:
+              timings=[[],[],[]]
+              for order in itertools.permutations(range(3)):
+                  for j in order:
+                      raw=subprocess.check_output([sys.executable,__file__,name,str(j)],text=True)
+                      timings[j].append(json.loads(raw.strip().splitlines()[-1]))
+              med=np.median(timings,axis=1)
+              print('SAMPLES',name,timings)
+              print('RESULT',name,'median time ms',med[:,0].round(3).tolist(),'peak MiB',med[:,1].round(2).tolist(),'speedup',round(med[0,0]/med[2,0],2))
+              xyz=coords(name)
+              wanted=versions[0](xyz)
+              for j in [1,2]:
+                  got=versions[j](xyz)
+                  for a,b in zip(wanted,got):np.testing.assert_array_equal(a,b,strict=True)
+                  del a,b,got
+              print('CONTROL',name,len(xyz),len(wanted[2]),'all three arrays exactly identical across three methods')
+              del wanted
+          
+          PY
+          python -u compare_compact.py
+      - name: Run upstream pytest selection
+        if: always()
+        shell: bash -l {0}
+        run: |
+          set -e
+          python -c "import matplotlib.pyplot"
+          pytest -q -k 'not testCommandExample19 and not testCommandExample20' --tb=short
