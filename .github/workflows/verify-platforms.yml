@@ -1,0 +1,141 @@
+name: Check compact distances across platforms and integer promotion
+on:
+  push:
+    branches: ['verify/distance-platforms-e46ab23']
+permissions:
+  contents: read
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            py: '3.10'
+          - os: macos-latest
+            py: '3.12'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 22
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      VECLIB_MAXIMUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PRODY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e46ab230ad0ca6df86e03b799f2e518daf6986d5
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: mamba-org/setup-micromamba@v1
+        with:
+          environment-file: environment.yml
+          cache-environment: false
+          create-args: python=${{ matrix.py }}
+      - name: Verify checkout
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "e46ab230ad0ca6df86e03b799f2e518daf6986d5"
+          test "$(git rev-parse HEAD^)" = "3aaff1002365e24d3aa54d315d9fe7dcd2888a4d"
+      - name: Build & compile HPB (Linux)
+        if: runner.os == 'Linux'
+        shell: bash -l {0}
+        run: |
+          pip install -e .
+          python setup.py build_ext --inplace --force
+          ls -lh prody/proteins/hpb.so || { echo "hpb.so missing"; exit 1; }
+
+      - name: Build & compile HPB (macOS)
+        if: runner.os == 'macOS'
+        shell: bash -l {0}
+        run: |
+          export CFLAGS="${CFLAGS} -D__NO_FLOAT16"
+          export CPPFLAGS="${CPPFLAGS} -D__NO_FLOAT16"
+
+          pushd prody/proteins/hpbmodule
+
+          gfortran -O3 -fPIC -c reg_tet.f || exit 1
+          
+          PYINC=$(python -c "import sysconfig; print(sysconfig.get_path('include'))")
+          PYLIBDIR=$(python -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")
+          export LIBRARY_PATH="$CONDA_PREFIX/lib:$PYLIBDIR:$LIBRARY_PATH"
+
+          g++ -O3 -g -fPIC -I"${PYINC}" -c hpbmodule.cpp -o hpbmodule.o || exit 1
+
+          g++ -dynamiclib -undefined dynamic_lookup \
+              -o hpb.so hpbmodule.o reg_tet.o \
+              -L"${PYLIBDIR}" -L"$CONDA_PREFIX/lib" -lgfortran || exit 1
+          
+          cp hpb.so ../
+          popd
+          
+          pip install -e .
+          python setup.py build_ext --inplace --force
+
+      - name: Compare compact outputs with the parent and independent reference
+        shell: bash -l {0}
+        run: |
+          set -e
+          python - <<'PY'
+          import ast, importlib, inspect, itertools, subprocess, sys, platform
+          from pathlib import Path
+          import numpy as np
+          m = importlib.import_module('prody.measure.measure')
+          assert Path(m.__file__).resolve() == Path('prody/measure/measure.py').resolve()
+          print("ENV", platform.system(), platform.machine(), sys.version, np.__version__)
+          parent = subprocess.check_output(["git","show","HEAD^:prody/measure/measure.py"], text=True)
+          dist = m.getDistance
+
+          # Model the integer promotion proposed in ProDy #2310 at a8ffcd7.
+          def promote(a, b, cell):
+              if np.asarray(a).dtype.kind in 'iu' or np.asarray(b).dtype.kind in 'iu':
+                  a = np.asarray(a, dtype=float)
+                  b = np.asarray(b, dtype=float)
+              return dist(a,b,cell)
+
+          def bind(source, f):
+              fn = next(x for x in ast.parse(source).body if isinstance(x,ast.FunctionDef) and x.name=='buildDistMatrix')
+              ns = dict(vars(m), getDistance=f)
+              exec(compile(ast.Module(body=[fn],type_ignores=[]),'<comparison>','exec'),ns)
+              return ns['buildDistMatrix']
+
+          types = (np.int8,np.uint8,np.int16,np.uint16,np.int32,np.uint32,np.int64,np.uint64,np.float32,np.float64)
+          for f in [dist, promote]:
+              old = bind(parent,f)
+              new = bind(inspect.getsource(m.buildDistMatrix),f)
+              checked = 0
+              for typ, n, sep, periodic in itertools.product(types,(1,2,7,35),(None,0,1,2,3,7,36),(False,True)):
+                  if periodic and np.dtype(typ).kind in 'iu' and f is dist:
+                      continue
+                  cell = np.array([302.,403.,100.]) if periodic else None
+                  xyz = (np.arange(n*3).reshape(n,3)*11%101).astype(typ)
+                  if n>1 and xyz.itemsize>1:
+                      xyz[0] = [0,0,0]
+                      xyz[1] = [300,400,0]
+                  saved = xyz.copy()
+                  kw = dict(unitcell=cell,seqsep=sep)
+                  with np.errstate(invalid='ignore',over='ignore'):
+                      expected = old(xyz,format='arr',**kw)
+                      arr = new(xyz,format='arr',**kw)
+                      row,col,actual = new(xyz,format='rcd',**kw)
+                  for a in (arr,actual):
+                      assert a.dtype == expected.dtype
+                      np.testing.assert_array_equal(a,expected)
+                  gap = 1 if sep is None else sep-1
+                  assert list(zip(row,col)) == [(i,j) for i in range(n) for j in range(n)[i+gap:]]
+                  assert len(row)==len(col)==len(arr)
+                  if f is promote:
+                      delta = saved[row].astype(float)-saved[col].astype(float)
+                      if periodic:
+                          delta -= np.rint(delta/cell)*cell
+                      np.testing.assert_allclose(actual,np.linalg.norm(delta,axis=1),rtol=1e-6)
+                  np.testing.assert_array_equal(saved,xyz)
+                  checked += 1
+              print('RESULT',f.__name__,checked,'distance arrays, index pairs, unchanged inputs')
+          PY
+      - name: Run measurement tests
+        shell: bash -l {0}
+        run: pytest -q prody/tests/measure
