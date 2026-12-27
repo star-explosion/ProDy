@@ -5,7 +5,7 @@ from numbers import Integral, Number
 
 from numpy import ndarray, power, sqrt, array, zeros, arccos, dot
 from numpy import sign, tile, concatenate, pi, cross, subtract, var
-from numpy import unique, where, divide, power
+from numpy import unique, where, divide, power, arange, empty
 
 from prody.atomic import Atomic, Residue, Atom, extendAtomicData
 from prody.kdtree import KDTree
@@ -32,11 +32,9 @@ DISTMAT_FORMATS = set(['mat', 'rcd', 'arr'])
 
 
 def buildDistMatrix(atoms1, atoms2=None, unitcell=None, format='mat', seqsep=None):
-    """Returns distance matrix.  When *atoms2* is given, a distance matrix
-    with shape ``(len(atoms1), len(atoms2))`` is built.  When *atoms2* is
-    **None**, a symmetric matrix with shape ``(len(atoms1), len(atoms1))``
-    is built.  If *unitcell* array is provided, periodic boundary conditions
-    will be taken into account.
+    """Return pairwise distances. With *atoms2*, the matrix has shape
+    ``(len(atoms1), len(atoms2))``. With only *atoms1*, the default is a
+    symmetric matrix. Supply *unitcell* for periodic boundary conditions.
 
     :arg atoms1: atom or coordinate data
     :type atoms1: :class:`.Atomic`, :class:`numpy.ndarray`
@@ -47,13 +45,15 @@ def buildDistMatrix(atoms1, atoms2=None, unitcell=None, format='mat', seqsep=Non
     :arg unitcell: orthorhombic unitcell dimension array with shape ``(3,)``
     :type unitcell: :class:`numpy.ndarray`
 
-    :arg format: format of the resulting array, one of ``'mat'`` (matrix,
-        default), ``'rcd'`` (arrays of row indices, column indices, and
-        distances), or ``'arr'`` (only array of distances)
-    :type format: bool
-    
-    :arg seqsep: if provided, distances will only be measured between atoms 
-        with resnum differences that are greater than or equal to seqsep. 
+    :arg format: With one input, return a matrix (``'mat'``, the default),
+        distances in row order (``'arr'``), or a tuple of row indices, column
+        indices and distances (``'rcd'``). Indices start at zero within
+        *atoms1*. With two inputs the result is always a matrix.
+    :type format: str
+
+    :arg seqsep: For compact outputs, row ``i`` starts at column ``i + 1`` by
+        default. If specified, the row uses the slice
+        ``atoms1[i + seqsep - 1:]``, based on positions in the input.
     :type seqsep: int
     """
 
@@ -89,24 +89,43 @@ def buildDistMatrix(atoms1, atoms2=None, unitcell=None, format='mat', seqsep=Non
         elif unitcell.shape != (3,):
             raise ValueError('unitcell.shape must be (3,)')
 
+    if symmetric and format not in DISTMAT_FORMATS:
+        raise ValueError('format must be one of mat, rcd, or arr')
+    if symmetric and format != 'mat':
+        n_atoms = len(atoms1)
+        if not n_atoms or atoms1.ndim < 2:
+            raise ValueError('compact distances require a nonempty coordinate array')
+
+        if seqsep is None:
+            size = n_atoms * (n_atoms - 1) // 2
+        else:
+            # Count the actual slices, including negative starts for seqsep=0.
+            size = sum(len(atoms2[i+spacing:]) for i in range(n_atoms))
+
+        # Use the first result to preserve the distance dtype and trailing shape.
+        start = 0
+        for i, xyz in enumerate(atoms1):
+            values = getDistance(xyz, atoms2[i+spacing:], unitcell)
+            if i == 0:
+                dist = empty((size,) + values.shape[1:], dtype=values.dtype)
+            stop = start + len(values)
+            dist[start:stop] = values
+            if stop == size:
+                break
+            start = stop
+
+        if format == 'arr':
+            return dist
+        indices = arange(n_atoms)
+        columns = [indices[i+spacing:] for i in range(n_atoms)]
+        counts = [len(cols) for cols in columns]
+        return indices.repeat(counts), concatenate(columns), dist
+
     dist = zeros((len(atoms1), len(atoms2)))
     if symmetric:
-        if format not in DISTMAT_FORMATS:
-            raise ValueError('format must be one of mat, rcd, or arr')
-        if format == 'mat':
-            for i, xyz in enumerate(atoms1[:-1]):
-                dist[i, i+spacing:] = dist[i+spacing:, i] = getDistance(xyz, atoms2[i+spacing:],
-                                                            unitcell)
-        else:
-            dist = concatenate([getDistance(xyz, atoms2[i+spacing:], unitcell)
-                                for i, xyz in enumerate(atoms1)])
-            if format == 'rcd':
-                n_atoms = len(atoms1)
-                rc = array([(i, j) for i in range(n_atoms)
-                            for j in range(i + 1, n_atoms)])
-                row, col = rc.T
-                dist = (row, col, dist)
-
+        for i, xyz in enumerate(atoms1[:-1]):
+            dist[i, i+spacing:] = dist[i+spacing:, i] = getDistance(
+                xyz, atoms2[i+spacing:], unitcell)
     else:
         for i, xyz in enumerate(atoms1):
             dist[i] = getDistance(xyz, atoms2, unitcell)
