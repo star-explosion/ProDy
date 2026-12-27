@@ -1,0 +1,109 @@
+name: Compare Intel Mac failures against the unmodified ProDy parent
+on:
+  push:
+    branches: ['verify/compare-intel-mac-57631aa']
+permissions:
+  contents: read
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            py: '3.12'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 22
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      VECLIB_MAXIMUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PRODY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 57631aac4b43558b1c9c503468193ede81ff4f7d
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: mamba-org/setup-micromamba@v1
+        with:
+          environment-file: environment.yml
+          cache-environment: false
+          create-args: python=${{ matrix.py }}
+      - name: Verify checkout
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = "57631aac4b43558b1c9c503468193ede81ff4f7d"
+          test "$(git rev-parse HEAD^)" = "3aaff1002365e24d3aa54d315d9fe7dcd2888a4d"
+      - name: Build & compile HPB (macOS)
+        if: runner.os == 'macOS'
+        shell: bash -l {0}
+        run: |
+          export CFLAGS="${CFLAGS} -D__NO_FLOAT16"
+          export CPPFLAGS="${CPPFLAGS} -D__NO_FLOAT16"
+
+          pushd prody/proteins/hpbmodule
+
+          gfortran -O3 -fPIC -c reg_tet.f || exit 1
+          
+          PYINC=$(python -c "import sysconfig; print(sysconfig.get_path('include'))")
+          PYLIBDIR=$(python -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")
+          export LIBRARY_PATH="$CONDA_PREFIX/lib:$PYLIBDIR:$LIBRARY_PATH"
+
+          g++ -O3 -g -fPIC -I"${PYINC}" -c hpbmodule.cpp -o hpbmodule.o || exit 1
+
+          g++ -dynamiclib -undefined dynamic_lookup \
+              -o hpb.so hpbmodule.o reg_tet.o \
+              -L"${PYLIBDIR}" -L"$CONDA_PREFIX/lib" -lgfortran || exit 1
+          
+          cp hpb.so ../
+          popd
+          
+          pip install -e .
+          python setup.py build_ext --inplace --force
+
+      - name: Compare interactions and connectivity in the same environment
+        shell: bash -l {0}
+        run: |
+          set -e
+          python - <<'PY'
+          import os, sys, re, subprocess, platform, multiprocessing
+          from pathlib import Path
+          import numpy as np
+          print('ENV', platform.platform(), sys.version, np.__version__, multiprocessing.get_start_method(), flush=True)
+          def git(*args):
+              return subprocess.check_output(['git', *args])
+          files = git('diff','--name-only','HEAD^','HEAD').decode().splitlines()
+          assert files == ['prody/measure/measure.py', 'prody/tests/measure/test_measure.py'], files
+          results = []
+          for ref in ('HEAD^', 'HEAD'):
+              for f in files:
+                  Path(f).write_bytes(git('show', ref+':'+f))
+              subprocess.run(['git','diff','--exit-code',ref,'--',*files],check=True)
+              print('CONTROL', git('rev-parse',ref).decode().strip(), flush=True)
+              failures = {}
+              for module in ['database/test_pfam_connectivity.py','proteins/test_insty.py::TestInteractions']:
+                  run = subprocess.run([sys.executable,'-B','-m','pytest','-q','--tb=line','--disable-warnings','prody/tests/'+module],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+                  print(run.stdout[-4900:],flush=True)
+                  assert run.returncode in (0,1)
+                  errors = [l for l in run.stdout.splitlines() if l.startswith(('FAILED ', 'ERROR '))]
+                  assert bool(errors) == bool(run.returncode), (module,run.returncode)
+                  for line in errors:
+                      test, _, desc = line.partition(' - ')
+                      failures[test] = desc
+              print('RESULT',ref,len(failures),'test failures and errors',flush=True)
+              results.append(failures)
+          diff = {test: desc for test,desc in results[1].items() if results[0].get(test)!=desc}
+          print('CONTROL new or changed failures',diff,flush=True)
+          print('CONTROL parent only',sorted(results[0].keys()-results[1].keys()),flush=True)
+          assert not diff
+          PY
+      - name: Test final candidate measurements
+        shell: bash -l {0}
+        run: |
+          set -e
+          git diff --exit-code HEAD -- prody/measure/measure.py prody/tests/measure/test_measure.py
+          python -B -m pytest -q prody/tests/measure
