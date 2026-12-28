@@ -1,0 +1,105 @@
+name: Check compact contact identities on 2K39 and run the upstream Linux suite
+on:
+  push:
+    branches: ['verify/compact-positions-57631aa']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10','3.11']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PRODY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 57631aac4b43558b1c9c503468193ede81ff4f7d
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Verify candidate and parent
+        run: |
+          test "$(git rev-parse HEAD)" = 57631aac4b43558b1c9c503468193ede81ff4f7d
+          test "$(git rev-parse HEAD^)" = 3aaff1002365e24d3aa54d315d9fe7dcd2888a4d
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+      - uses: mamba-org/setup-micromamba@v1
+        with:
+          environment-file: environment.yml
+          cache-environment: false
+          create-args: python=${{ matrix.python }}
+      - name: Build extensions
+        shell: bash -l {0}
+        run: |
+          set -e
+          pip install -e .
+          python setup.py build_ext --inplace --force
+          ls -lh prody/proteins/hpb.so
+      - name: Check default matrix and contact identities against independent pair queries
+        shell: bash -l {0}
+        run: |
+          set -e
+          python -u - <<'PY'
+          import ast, importlib, itertools, platform, subprocess, sys
+          from pathlib import Path
+          import numpy as np
+          import prody
+          m=importlib.import_module('prody.measure.measure')
+          assert Path(m.__file__).resolve()==Path('prody/measure/measure.py').resolve()
+          parent=subprocess.check_output(['git','show','HEAD:prody/measure/measure.py'],text=True)
+          fn=next(x for x in ast.parse(parent).body if isinstance(x,ast.FunctionDef) and x.name=='buildDistMatrix')
+          ns=vars(m).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'<parent>', 'exec'),ns)
+          old=ns['buildDistMatrix']
+          new=m.buildDistMatrix
+          from scipy.spatial import cKDTree
+          print('ENV', platform.python_version(),np.__version__,prody.__version__,m.__file__)
+          frames=prody.parsePDB('prody/tests/datafiles/pdb2k39_ca.pdb').getCoordsets()
+          assert frames.shape==(116,76,3)
+          for sep in [None,3,6]:
+              totals=np.zeros(4,dtype=np.int64)
+              for x in frames:
+                  k=1 if sep is None else sep-1
+                  near=cKDTree(x).query_pairs(8.,output_type='ndarray')
+                  ref={(i,j) for i,j in near if j-i>=k and np.linalg.norm(x[i]-x[j])<8.}
+                  i,j,d=old(x,format='rcd',seqsep=sep)
+                  r,c,v=new(x,format='rcd',seqsep=sep)
+                  np.testing.assert_array_equal(v,d,strict=True)
+                  np.testing.assert_array_equal(new(x,format='arr',seqsep=sep),d,strict=True)
+                  assert len(r)==len(c)==len(v)
+                  rows,cols=np.triu_indices(len(x),k=k)
+                  np.testing.assert_array_equal(rows,r)
+                  np.testing.assert_array_equal(cols,c)
+                  np.testing.assert_allclose(v,np.linalg.norm(x[r]-x[c],axis=1),rtol=1e-12)
+                  before={(a,b)for a,b,dist in zip(i,j,d)if dist<8.}
+                  after=set(zip(r[v<8.],c[v<8.]))
+                  assert after==ref and len(ref)==len(before)
+                  totals+=[len(ref),len(before-ref),len(ref-before),int(before!=ref)]
+              print('CONTACTS',sep,'frames',len(frames),'lengths before',len(i),len(j),len(d),'after',len(r),len(c),len(v),'expected, old extra, old missing, affected frames',totals.tolist())
+              assert totals[3]==(0 if sep is None else len(frames))
+          x=prody.parsePDB('prody/tests/datafiles/pdb1ubi.pdb').getCoords()
+          assert len(x)==683
+          mat=new(x)
+          np.testing.assert_array_equal(mat,old(x),strict=True)
+          for low,high in [(0,1.6),(1.4,2.0)]:
+              pairs=set(zip(*np.where(np.triu((low<mat)&(mat<=high),1))))
+              expected={(i,j)for i,j in cKDTree(x).query_pairs(high)if np.linalg.norm(x[i]-x[j])>low}
+              assert pairs==expected
+              print('MATRIX',low,high,len(pairs),'matches parent and independent search')
+          PY
+          git diff --exit-code HEAD -- prody/measure/measure.py prody/tests/measure/test_measure.py
+      - name: Run upstream pytest selection
+        shell: bash -l {0}
+        run: |
+          set -e
+          python -c "import matplotlib.pyplot"
+          pytest -q -k 'not testCommandExample19 and not testCommandExample20' --tb=short
