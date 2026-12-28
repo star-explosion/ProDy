@@ -55,7 +55,10 @@ jobs:
           import prody
           m=importlib.import_module('prody.measure.measure')
           assert Path(m.__file__).resolve()==Path('prody/measure/measure.py').resolve()
-          parent=subprocess.check_output(['git','show','HEAD:prody/measure/measure.py'],text=True)
+          parent=subprocess.check_output(['git','show','HEAD^:prody/measure/measure.py'],text=True)
+          source=Path(m.__file__).read_text()
+          assert parent!=source and 'rc = array([(i, j)' in parent and 'indices.repeat(counts)' in source
+          print('REVISIONS',subprocess.check_output(['git','log','-2','--format=%H'],text=True).splitlines())
           fn=next(x for x in ast.parse(parent).body if isinstance(x,ast.FunctionDef) and x.name=='buildDistMatrix')
           ns=vars(m).copy()
           exec(compile(ast.Module(body=[fn],type_ignores=[]),'<parent>', 'exec'),ns)
