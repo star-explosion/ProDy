@@ -1,0 +1,174 @@
+name: Check compact pairs alongside six pending ProDy changes
+on:
+  push:
+    branches: ['verify/compact-integration-57631aa']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      MPLBACKEND: Agg
+      PRODY_NO_UPDATE_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 57631aac4b43558b1c9c503468193ede81ff4f7d
+          persist-credentials: false
+          fetch-depth: 80
+
+      - name: Verify candidate and parent
+        run: |
+          test "$(git rev-parse HEAD)" = 57631aac4b43558b1c9c503468193ede81ff4f7d
+          test "$(git rev-parse HEAD^)" = 3aaff1002365e24d3aa54d315d9fe7dcd2888a4d
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+      - name: Check all subsets of pending measure and distance changes
+        run: |
+          set -eu
+          export GIT_AUTHOR_NAME=check GIT_COMMITTER_NAME=check GIT_AUTHOR_EMAIL=check@example.invalid GIT_COMMITTER_EMAIL=check@example.invalid
+          git fetch --no-tags --depth=80 https://github.com/prody/ProDy.git refs/pull/2303/head:refs/check/2303 refs/pull/2306/head:refs/check/2306 refs/pull/2307/head:refs/check/2307 refs/pull/2309/head:refs/check/2309 refs/pull/2310/head:refs/check/2310 refs/pull/2312/head:refs/check/2312
+          python -u - <<'PY'
+          import itertools,subprocess
+          def git(*args):
+              return subprocess.check_output(['git',*args],text=True).strip()
+          tip=git('rev-parse','HEAD')
+          base=git('rev-parse','HEAD^')
+          heads={2303:'4bded145d5be758efc5f19a9157a4edaf3b88346',2306:'c6cb063070f0fa9b4a6180a36d94b02f10b38555',2307:'1b91a0cd269983165b8704ab88fcffa4dbca420d',2309:'01ff10d8f88d28100eb4131a35d953d10a0afd00',2310:'a8ffcd7edd33e605d8e1ab72cb4e1acfa85019a2',2312:'3178998933610b416171661c5442d6060d8f8fd0'}
+          for n,r in heads.items():
+              assert git('rev-parse','refs/check/'+str(n))==r
+              anc=git('merge-base',base,r)
+              print('INPUT',n,r,anc,git('diff','--name-only',anc,r).splitlines())
+          heads={0:tip,**heads}
+          def diff(a,b):
+              return [l for l in git('diff','-U0',a,b).splitlines() if l.startswith(('+','-')) and not l.startswith(('+++','---'))]
+          expected=diff(base,tip)
+          trees={frozenset():base}
+          edges=deltas=0
+          for count in range(1,len(heads)+1):
+              for keys in itertools.combinations(heads,count):
+                  group=frozenset(keys)
+                  for n in keys:
+                      prev=trees[group-{n}]
+                      tree=git('merge-tree','--write-tree',prev,heads[n])
+                      if group not in trees:
+                          trees[group]=git('commit-tree',tree,'-p',prev,'-p',heads[n],'-m','integration')
+                      assert tree==git('rev-parse',trees[group]+'^{tree}'),(keys,n)
+                      edges+=1
+                  if 0 in group:
+                      assert diff(trees[group-{0}],trees[group])==expected
+                      deltas+=1
+          assert len(trees)==128 and edges==448 and deltas==64
+          print('MATCH',len(trees),'trees including base',edges,'insertions',deltas,'candidate deltas')
+          git('checkout','--detach',trees[frozenset(heads)])
+          assert git('rev-parse','HEAD^')==trees[frozenset(heads)-{0}]
+          git('diff','--check','HEAD^','HEAD')
+          PY
+      - uses: mamba-org/setup-micromamba@4b9113af4fba0e9e1124b252dd6497a419e7396d
+        with:
+          environment-file: environment.yml
+          cache-environment: false
+          create-args: python=${{ matrix.python }}
+      - name: Build extensions
+        shell: bash -l {0}
+        run: |
+          set -e
+          pip install -e .
+          python setup.py build_ext --inplace --force
+          ls -lh prody/proteins/hpb.so
+      - name: Check default matrix and contact identities against independent pair queries
+        shell: bash -l {0}
+        run: |
+          set -e
+          python -u - <<'PY'
+          import ast, importlib, itertools, platform, subprocess, sys
+          from pathlib import Path
+          import numpy as np
+          import prody
+          m=importlib.import_module('prody.measure.measure')
+          assert Path(m.__file__).resolve()==Path('prody/measure/measure.py').resolve()
+          parent=subprocess.check_output(['git','show','HEAD^:prody/measure/measure.py'],text=True)
+          source=Path(m.__file__).read_text()
+          assert parent!=source and 'rc = array([(i, j)' in parent and 'indices.repeat(counts)' in source
+          print('REVISIONS',subprocess.check_output(['git','log','-2','--format=%H'],text=True).splitlines())
+          fn=next(x for x in ast.parse(parent).body if isinstance(x,ast.FunctionDef) and x.name=='buildDistMatrix')
+          ns=vars(m).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),'<parent>', 'exec'),ns)
+          old=ns['buildDistMatrix']
+          new=m.buildDistMatrix
+          from scipy.spatial import cKDTree
+          print('ENV', platform.python_version(),np.__version__,prody.__version__,m.__file__)
+          frames=prody.parsePDB('prody/tests/datafiles/pdb2k39_ca.pdb').getCoordsets()
+          assert frames.shape==(116,76,3)
+          for sep in [None,3,6]:
+              totals=np.zeros(4,dtype=np.int64)
+              for x in frames:
+                  k=1 if sep is None else sep-1
+                  near=cKDTree(x).query_pairs(8.,output_type='ndarray')
+                  ref={(i,j) for i,j in near if j-i>=k and np.linalg.norm(x[i]-x[j])<8.}
+                  i,j,d=old(x,format='rcd',seqsep=sep)
+                  r,c,v=new(x,format='rcd',seqsep=sep)
+                  np.testing.assert_array_equal(v,d,strict=True)
+                  np.testing.assert_array_equal(new(x,format='arr',seqsep=sep),d,strict=True)
+                  assert len(r)==len(c)==len(v)
+                  rows,cols=np.triu_indices(len(x),k=k)
+                  np.testing.assert_array_equal(rows,r)
+                  np.testing.assert_array_equal(cols,c)
+                  np.testing.assert_allclose(v,np.linalg.norm(x[r]-x[c],axis=1),rtol=1e-12)
+                  before={(a,b)for a,b,dist in zip(i,j,d)if dist<8.}
+                  after=set(zip(r[v<8.],c[v<8.]))
+                  assert after==ref and len(ref)==len(before)
+                  totals+=[len(ref),len(before-ref),len(ref-before),int(before!=ref)]
+              print('CONTACTS',sep,'frames',len(frames),'lengths before',len(i),len(j),len(d),'after',len(r),len(c),len(v),'expected, old extra, old missing, affected frames',totals.tolist())
+              assert totals[3]==(0 if sep is None else len(frames))
+          x=prody.parsePDB('prody/tests/datafiles/pdb1ubi.pdb').getCoords()
+          assert len(x)==683
+          mat=new(x)
+          np.testing.assert_array_equal(mat,old(x),strict=True)
+          for low,high in [(0,1.6),(1.4,2.0)]:
+              pairs=set(zip(*np.where(np.triu((low<mat)&(mat<=high),1))))
+              expected={(i,j)for i,j in cKDTree(x).query_pairs(high)if np.linalg.norm(x[i]-x[j])>low}
+              assert pairs==expected
+              print('MATRIX',low,high,len(pairs),'matches parent and independent search')
+          from prody import parsePDB
+          atoms=parsePDB('prody/tests/datafiles/pdb1ubi.pdb')
+          r,c,d=new(atoms,format='rcd')
+          for low,high in [(0,1.6),(1.4,2.0)]:
+              expected=[(int(a),int(b)) for a,b,v in zip(r,c,d) if low<v<=high]
+              actual=[tuple(b.getIndices()) for b in atoms.inferBonds(high,low,set_bonds=False)]
+              assert actual==expected
+              print('BONDS',low,high,len(actual),'compact equals KDTree')
+          checks=0
+          rng=np.random.default_rng(20261228)
+          for dtype,n in itertools.product([np.uint16,np.int16,np.int32,np.float32,np.float64],[1,2,4,11,76]):
+              x=rng.integers(0,32000,(n,3)).astype(dtype)
+              for cell,sep in itertools.product([None,np.array([1403.,2103.,3623.])],[None,0,1,2,3,n,n+1,n+2]):
+                  rows,cols,dist=new(x,format='rcd',seqsep=sep,unitcell=cell)
+                  arr=old(x,format='arr',seqsep=sep,unitcell=cell)
+                  np.testing.assert_array_equal(dist,arr,strict=True)
+                  offset=1 if sep is None else sep-1
+                  pairs=[(i,j) for i in range(n) for j in range(n)[i+offset:]]
+                  assert list(zip(rows,cols))==pairs and len(rows)==len(cols)==len(dist)==len(pairs)
+                  delta=x[rows].astype(float)-x[cols].astype(float)
+                  if cell is not None:
+                      delta=(delta+cell/2)%cell-cell/2
+                  np.testing.assert_allclose(dist,np.linalg.norm(delta,axis=1),rtol=1e-6)
+                  checks+=1
+          print('MATCH',checks,'integer and float distances, indices, periodic and no-cell')
+          PY
+          git diff --exit-code HEAD -- prody/measure/measure.py prody/tests/measure/test_measure.py
+      - name: Run upstream pytest selection
+        shell: bash -l {0}
+        run: |
+          set -e
+          python -c "import matplotlib.pyplot"
+          pytest -q -k 'not testCommandExample19 and not testCommandExample20' --tb=short
